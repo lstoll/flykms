@@ -1,0 +1,4 @@
+.bin/
+# Local deployment config (see fly.example.toml, flykms.example.yaml).
+/fly.toml
+/flykms.yaml

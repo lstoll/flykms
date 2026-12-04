@@ -1,0 +1,31 @@
+# Example Fly config. Copy to fly.toml (gitignored) and set the app name.
+# The server config is shipped from the local flykms.yaml (also gitignored)
+# via [[files]], so it isn't baked into the image.
+app = "flykms"
+primary_region = "fra"
+
+[env]
+  FLYKMS_CONFIG = "/etc/flykms/flykms.yaml"
+
+[[files]]
+  guest_path = "/etc/flykms/flykms.yaml"
+  local_path = "flykms.yaml"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  # Cheap: suspend when idle and resume on the next request.
+  auto_stop_machines = "suspend"
+  auto_start_machines = true
+  min_machines_running = 0
+
+  [[http_service.checks]]
+    grace_period = "5s"
+    interval = "30s"
+    method = "GET"
+    path = "/healthz"
+    timeout = "2s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

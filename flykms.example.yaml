@@ -1,0 +1,57 @@
+# flykms server config. ${NAME} is replaced from the environment (Fly
+# secrets); unset variables are an error. "$$" is a literal "$".
+listen: ":8080"
+
+# OIDC tokens must carry this audience.
+audience: https://kms.example.com
+
+# Rotate: add a new key, make it active, Rewrap stored handles, then drop
+# the old key. Generate with `flykms gen-master-key`.
+#
+# On Fly, wrap the key with a Fly secret key so it's only usable on a Machine
+# of the app: `fly ssh console -C "/flykms fly-wrap-master -id k1 -env ..."`
+# prints a "fly:<SECRET_KEY>:<ciphertext>" value, which is safe to commit.
+# Keep an offline escrow copy of the raw key; Fly keys can't be exported.
+master_keys:
+  active: k1
+  keys:
+    k1: ${FLYKMS_MASTER_KEY_K1}
+    # k1: fly:FLYKMS_MASTER:<base64 ciphertext>
+
+issuers:
+  - url: https://oidc.kube1.example.com
+  # - url: https://oidc.fly.io/<org>
+
+# Static bearer tokens, for callers with no OIDC identity (e.g. the kube
+# apiserver KMS plugin). Generate with `flykms gen-token`. Use either the raw
+# value (via env) or its sha256.
+tokens:
+  - name: kube1-node1
+    token: ${KUBE1_NODE1_TOKEN}
+  - name: ci
+    sha256: 0000000000000000000000000000000000000000000000000000000000000000
+
+# Keys created with a policy can be used by its members for its ops:
+# public, sign, verify, encrypt, decrypt.
+policies:
+  kube1-apiserver:
+    members:
+      - token: kube1-node1
+    ops: [encrypt, decrypt, sign, public]
+  k8scerts-ca:
+    members:
+      - issuer: https://oidc.kube1.example.com
+        subject: system:serviceaccount:k8scerts:issuer
+    ops: [sign, public]
+
+# May create keys bound to themselves (and use them for everything).
+self_service:
+  - issuer: https://oidc.kube1.example.com
+    subject: system:serviceaccount:*   # trailing * = prefix match
+
+# May create policy-bound keys and Rewrap handles. Cannot use keys.
+admins:
+  - token: ci
+
+# Hex key IDs refused regardless of binding.
+revoked_keys: []

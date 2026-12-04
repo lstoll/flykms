@@ -1,0 +1,25 @@
+syntax = "proto3";
+
+package flykms.internal.v1;
+
+import "flykms/v1/kms.proto";
+
+option go_package = "lds.li/flykms/internal/handlepb;handlepb";
+
+// HandleHeader is the authenticated-but-unencrypted part of a key handle. Its
+// serialized bytes are bound to the sealed key material as AEAD associated
+// data, so it cannot be modified without invalidating the handle.
+message HandleHeader {
+  // ID of the master key the material is sealed under.
+  string master_key_id = 1;
+  // Random 16-byte key ID, stable across rewraps.
+  bytes key_id = 2;
+  flykms.v1.Algorithm algorithm = 3;
+  oneof binding {
+    // Named policy in the server config.
+    string policy = 4;
+    // Canonical principal string of the owning caller.
+    string owner = 5;
+  }
+  int64 created_unix = 6;
+}

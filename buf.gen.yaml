@@ -1,0 +1,8 @@
+version: v2
+plugins:
+  - local: .bin/protoc-gen-go
+    out: .
+    opt: module=lds.li/flykms
+  - local: .bin/protoc-gen-connect-go
+    out: .
+    opt: module=lds.li/flykms

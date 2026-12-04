@@ -1,0 +1,182 @@
+syntax = "proto3";
+
+package flykms.v1;
+
+option go_package = "lds.li/flykms/client/flykmsv1;flykmsv1";
+
+// KMSService performs cryptographic operations with keys whose material never
+// leaves the service in plaintext. Keys are referenced by opaque handles: the
+// key material, sealed under the service's master key together with the key's
+// algorithm and access binding. The service itself is stateless; callers store
+// their handles.
+//
+// Every call is authenticated with an `Authorization: Bearer <token>` header,
+// carrying either an OIDC ID token from a trusted issuer (with the service's
+// audience) or a configured static token.
+service KMSService {
+  // CreateKey generates a new key and returns its handle. With no policy the
+  // key is bound to the calling principal (self-service); binding a key to a
+  // named policy requires admin.
+  rpc CreateKey(CreateKeyRequest) returns (CreateKeyResponse);
+
+  // GetPublicKey returns the public half and metadata of a key.
+  rpc GetPublicKey(GetPublicKeyRequest) returns (GetPublicKeyResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+
+  // Sign signs a digest (or, for Ed25519, the message) with an asymmetric key.
+  rpc Sign(SignRequest) returns (SignResponse);
+
+  // Encrypt encrypts with a symmetric AEAD key.
+  rpc Encrypt(EncryptRequest) returns (EncryptResponse);
+
+  // Decrypt decrypts with a symmetric AEAD key.
+  rpc Decrypt(DecryptRequest) returns (DecryptResponse);
+
+  // MAC computes a MAC with an HMAC key. Authorized as "sign".
+  rpc MAC(MACRequest) returns (MACResponse);
+
+  // VerifyMAC verifies a MAC with an HMAC key. Authorized as "verify".
+  rpc VerifyMAC(VerifyMACRequest) returns (VerifyMACResponse);
+
+  // Rewrap re-seals a handle under the currently active master key, keeping
+  // the key material and binding. Requires admin.
+  rpc Rewrap(RewrapRequest) returns (RewrapResponse);
+
+  // WhoAmI returns the principal the service resolved the caller's token to.
+  rpc WhoAmI(WhoAmIRequest) returns (WhoAmIResponse) {
+    option idempotency_level = NO_SIDE_EFFECTS;
+  }
+}
+
+enum Algorithm {
+  ALGORITHM_UNSPECIFIED = 0;
+  // ECDSA P-256 with SHA-256. Signatures are ASN.1 DER.
+  ALGORITHM_EC_SIGN_P256_SHA256 = 1;
+  // ECDSA P-384 with SHA-384. Signatures are ASN.1 DER.
+  ALGORITHM_EC_SIGN_P384_SHA384 = 2;
+  ALGORITHM_RSA_SIGN_PKCS1_2048_SHA256 = 3;
+  ALGORITHM_RSA_SIGN_PKCS1_3072_SHA256 = 4;
+  ALGORITHM_RSA_SIGN_PKCS1_4096_SHA256 = 5;
+  // RSASSA-PSS, salt length equal to the hash length.
+  ALGORITHM_RSA_SIGN_PSS_3072_SHA256 = 6;
+  // Pure Ed25519; Sign takes the message, not a digest.
+  ALGORITHM_ED25519 = 7;
+  // AES-256-GCM with random 96-bit nonces.
+  ALGORITHM_AES_256_GCM = 8;
+  ALGORITHM_HMAC_SHA256 = 9;
+  // ML-DSA (FIPS 204), hedged signing. Sign takes either the message (pure
+  // ML-DSA, optionally with a context) or a 64-byte external mu (RFC 9881)
+  // as the digest.
+  ALGORITHM_ML_DSA_44 = 10;
+  ALGORITHM_ML_DSA_65 = 11;
+  ALGORITHM_ML_DSA_87 = 12;
+}
+
+message CreateKeyRequest {
+  Algorithm algorithm = 1;
+  // Named policy from the server config to bind the key to. Empty binds the
+  // key to the caller.
+  string policy = 2;
+}
+
+message CreateKeyResponse {
+  string handle = 1;
+  KeyInfo key = 2;
+}
+
+message KeyInfo {
+  // Hex key ID, stable across rewraps. Used in audit logs and revocation.
+  string key_id = 1;
+  Algorithm algorithm = 2;
+  // Exactly one of policy/owner is set.
+  string policy = 3;
+  string owner = 4;
+  // PKIX (SubjectPublicKeyInfo) DER. Empty for symmetric keys.
+  bytes public_key = 5;
+  int64 created_unix = 6;
+}
+
+message GetPublicKeyRequest {
+  string handle = 1;
+}
+
+message GetPublicKeyResponse {
+  KeyInfo key = 1;
+}
+
+message SignRequest {
+  string handle = 1;
+  oneof input {
+    // Pre-hashed digest, using the algorithm's hash. For ML-DSA, the 64-byte
+    // external mu message representative (RFC 9881). Not valid for Ed25519.
+    bytes digest = 2;
+    // Message to be hashed (or, for Ed25519 and ML-DSA, signed directly) by
+    // the service.
+    bytes data = 3;
+  }
+  // ML-DSA context string (at most 255 bytes), only with data. With a
+  // digest the context is already part of mu.
+  bytes context = 4;
+}
+
+message SignResponse {
+  bytes signature = 1;
+}
+
+message EncryptRequest {
+  string handle = 1;
+  bytes plaintext = 2;
+  bytes associated_data = 3;
+}
+
+message EncryptResponse {
+  bytes ciphertext = 1;
+}
+
+message DecryptRequest {
+  string handle = 1;
+  bytes ciphertext = 2;
+  bytes associated_data = 3;
+}
+
+message DecryptResponse {
+  bytes plaintext = 1;
+}
+
+message MACRequest {
+  string handle = 1;
+  bytes data = 2;
+}
+
+message MACResponse {
+  bytes mac = 1;
+}
+
+message VerifyMACRequest {
+  string handle = 1;
+  bytes data = 2;
+  bytes mac = 3;
+}
+
+message VerifyMACResponse {
+  bool valid = 1;
+}
+
+message RewrapRequest {
+  string handle = 1;
+}
+
+message RewrapResponse {
+  string handle = 1;
+}
+
+message WhoAmIRequest {}
+
+message WhoAmIResponse {
+  // Canonical principal string, as used for key ownership, e.g.
+  // "token:kube1-node1" or "oidc:https://issuer#subject".
+  string principal = 1;
+  bool admin = 2;
+  bool self_service = 3;
+}
