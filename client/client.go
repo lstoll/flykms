@@ -10,6 +10,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"time"
 
 	"connectrpc.com/connect/v2"
 	"connectrpc.com/connect/v2/connecthttp"
@@ -30,7 +31,8 @@ type options struct {
 // Option configures a Client.
 type Option func(*options)
 
-// WithHTTPClient sets the HTTP client used for calls.
+// WithHTTPClient sets the HTTP client used for calls. The default has a 30s
+// timeout.
 func WithHTTPClient(hc connecthttp.HTTPClient) Option {
 	return func(o *options) { o.httpClient = hc }
 }
@@ -38,7 +40,7 @@ func WithHTTPClient(hc connecthttp.HTTPClient) Option {
 // New returns a client for the flykms service at baseURL (e.g.
 // "https://kms.example.com"), authenticating each call with a token from ts.
 func New(baseURL string, ts TokenSource, opts ...Option) *Client {
-	o := options{httpClient: http.DefaultClient}
+	o := options{httpClient: &http.Client{Timeout: 30 * time.Second}}
 	for _, opt := range opts {
 		opt(&o)
 	}

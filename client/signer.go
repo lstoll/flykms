@@ -63,6 +63,10 @@ func (s *Signer) Sign(_ io.Reader, digest []byte, opts crypto.SignerOpts) ([]byt
 
 // SignContext is Sign with a caller-supplied context.
 func (s *Signer) SignContext(ctx context.Context, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	if opts == nil {
+		// Treated as "no pre-hash", as crypto/mldsa and crypto/ed25519 do.
+		opts = crypto.Hash(0)
+	}
 	if err := checkOpts(s.info.GetAlgorithm(), opts); err != nil {
 		return nil, err
 	}
@@ -86,7 +90,10 @@ func (s *Signer) SignContext(ctx context.Context, digest []byte, opts crypto.Sig
 
 func checkOpts(alg flykmsv1.Algorithm, opts crypto.SignerOpts) error {
 	var want crypto.Hash
-	_, isPSS := opts.(*rsa.PSSOptions)
+	pss, isPSS := opts.(*rsa.PSSOptions)
+	if isPSS && pss == nil {
+		return fmt.Errorf("flykms: nil *rsa.PSSOptions")
+	}
 	if isMLDSA(alg) {
 		if h := opts.HashFunc(); h != 0 && h != crypto.MLDSAMu {
 			return fmt.Errorf("flykms: ML-DSA key requires hash 0 (pure) or crypto.MLDSAMu, got %v", h)
@@ -104,6 +111,10 @@ func checkOpts(alg flykmsv1.Algorithm, opts crypto.SignerOpts) error {
 	case flykmsv1.Algorithm_ALGORITHM_RSA_SIGN_PSS_3072_SHA256:
 		if !isPSS {
 			return fmt.Errorf("flykms: RSA-PSS key requires *rsa.PSSOptions")
+		}
+		// The service always signs with a salt as long as the hash.
+		if pss.SaltLength != rsa.PSSSaltLengthEqualsHash && pss.SaltLength != crypto.SHA256.Size() {
+			return fmt.Errorf("flykms: RSA-PSS key only supports salt length equal to the hash (rsa.PSSSaltLengthEqualsHash), got %d", pss.SaltLength)
 		}
 		want = crypto.SHA256
 	case flykmsv1.Algorithm_ALGORITHM_EC_SIGN_P256_SHA256,

@@ -58,6 +58,9 @@ func NewMaster(active string, keys map[string][]byte) (*Master, error) {
 	return m, nil
 }
 
+// Active returns the ID of the master key new handles are sealed with.
+func (m *Master) Active() string { return m.active }
+
 // Seal seals material under the active master key. hdr.MasterKeyId is set.
 func (m *Master) Seal(hdr *handlepb.HandleHeader, material []byte) (string, error) {
 	hdr = proto.CloneOf(hdr)

@@ -42,12 +42,19 @@ policies:
     members:
       - issuer: https://oidc.kube1.example.com
         subject: system:serviceaccount:k8scerts:issuer
+        # Optional: top-level string claims that must all match exactly,
+        # e.g. for Fly machine OIDC tokens:
+        #   claims: {org_slug: personal, app_name: my-app}
+        # Nested claims (like Kubernetes' "kubernetes.io" object) can't be
+        # matched yet.
     ops: [sign, public]
 
 # May create keys bound to themselves (and use them for everything).
 self_service:
   - issuer: https://oidc.kube1.example.com
-    subject: system:serviceaccount:*   # trailing * = prefix match
+    # A trailing * is a plain string prefix match, so end the prefix with ":"
+    # (system:serviceaccount:app* would also match "apple").
+    subject: system:serviceaccount:*
 
 # May create policy-bound keys and Rewrap handles. Cannot use keys.
 admins:

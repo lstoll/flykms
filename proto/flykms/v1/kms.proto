@@ -24,7 +24,9 @@ service KMSService {
     option idempotency_level = NO_SIDE_EFFECTS;
   }
 
-  // Sign signs a digest (or, for Ed25519, the message) with an asymmetric key.
+  // Sign signs with an asymmetric key. Callers send either a digest (for
+  // ML-DSA, a 64-byte external mu) or the data itself, which the service
+  // hashes (or, for Ed25519 and ML-DSA, signs directly).
   rpc Sign(SignRequest) returns (SignResponse);
 
   // Encrypt encrypts with a symmetric AEAD key.

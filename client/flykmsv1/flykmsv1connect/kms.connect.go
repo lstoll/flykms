@@ -120,7 +120,9 @@ type KMSServiceClient interface {
 	CreateKey(context.Context, *flykmsv1.CreateKeyRequest) (*flykmsv1.CreateKeyResponse, error)
 	// GetPublicKey returns the public half and metadata of a key.
 	GetPublicKey(context.Context, *flykmsv1.GetPublicKeyRequest) (*flykmsv1.GetPublicKeyResponse, error)
-	// Sign signs a digest (or, for Ed25519, the message) with an asymmetric key.
+	// Sign signs with an asymmetric key. Callers send either a digest (for
+	// ML-DSA, a 64-byte external mu) or the data itself, which the service
+	// hashes (or, for Ed25519 and ML-DSA, signs directly).
 	Sign(context.Context, *flykmsv1.SignRequest) (*flykmsv1.SignResponse, error)
 	// Encrypt encrypts with a symmetric AEAD key.
 	Encrypt(context.Context, *flykmsv1.EncryptRequest) (*flykmsv1.EncryptResponse, error)
@@ -151,7 +153,9 @@ type KMSServiceHandler interface {
 	CreateKey(context.Context, *flykmsv1.CreateKeyRequest) (*flykmsv1.CreateKeyResponse, error)
 	// GetPublicKey returns the public half and metadata of a key.
 	GetPublicKey(context.Context, *flykmsv1.GetPublicKeyRequest) (*flykmsv1.GetPublicKeyResponse, error)
-	// Sign signs a digest (or, for Ed25519, the message) with an asymmetric key.
+	// Sign signs with an asymmetric key. Callers send either a digest (for
+	// ML-DSA, a 64-byte external mu) or the data itself, which the service
+	// hashes (or, for Ed25519 and ML-DSA, signs directly).
 	Sign(context.Context, *flykmsv1.SignRequest) (*flykmsv1.SignResponse, error)
 	// Encrypt encrypts with a symmetric AEAD key.
 	Encrypt(context.Context, *flykmsv1.EncryptRequest) (*flykmsv1.EncryptResponse, error)

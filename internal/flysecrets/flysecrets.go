@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -16,6 +17,34 @@ import (
 	"strings"
 	"time"
 )
+
+// StatusError is a non-200 response from the API.
+type StatusError struct {
+	Key, Op string
+	Code    int
+	Body    string
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("fly secretkeys %s %s: status %d: %s", e.Key, e.Op, e.Code, e.Body)
+}
+
+// Temporary reports whether the request may succeed if retried: server
+// errors and rate limiting. Client errors (unknown key, wrong associated
+// data, forbidden) are permanent.
+func (e *StatusError) Temporary() bool {
+	return e.Code >= 500 || e.Code == http.StatusTooManyRequests
+}
+
+// IsTemporary reports whether err from this package is worth retrying:
+// transport failures and temporary API statuses.
+func IsTemporary(err error) bool {
+	var se *StatusError
+	if errors.As(err, &se) {
+		return se.Temporary()
+	}
+	return err != nil
+}
 
 // socketPath is the machine API socket; a variable for tests.
 var socketPath = "/.fly/api"
@@ -85,7 +114,7 @@ func (c *Client) call(ctx context.Context, key, op string, body map[string][]byt
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("fly secretkeys %s %s: status %d: %s", key, op, resp.StatusCode, strings.TrimSpace(string(rb)))
+		return &StatusError{Key: key, Op: op, Code: resp.StatusCode, Body: strings.TrimSpace(string(rb))}
 	}
 	if err := json.Unmarshal(rb, res); err != nil {
 		return fmt.Errorf("fly secretkeys %s: decoding response: %w", op, err)

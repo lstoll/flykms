@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"path/filepath"
@@ -66,8 +67,12 @@ func TestRoundTrip(t *testing.T) {
 	if _, err := c.Decrypt(ctx, "KEY", ct, []byte("other")); err == nil {
 		t.Fatal("want error for wrong associated data")
 	}
-	if _, err := c.Decrypt(ctx, "MISSING", ct, nil); err == nil {
-		t.Fatal("want error for unknown key")
+	_, err = c.Decrypt(ctx, "KEY", ct, []byte("other"))
+	if IsTemporary(err) {
+		t.Fatalf("wrong associated data should be permanent: %v", err)
+	}
+	if _, err := c.Decrypt(ctx, "MISSING", ct, nil); err == nil || IsTemporary(err) {
+		t.Fatalf("unknown key should be a permanent error: %v", err)
 	}
 }
 
@@ -75,5 +80,19 @@ func TestNewRequiresApp(t *testing.T) {
 	t.Setenv("FLY_APP_NAME", "")
 	if _, err := New(); err == nil {
 		t.Fatal("want error without FLY_APP_NAME")
+	}
+}
+
+func TestIsTemporary(t *testing.T) {
+	for code, want := range map[int]bool{400: false, 403: false, 404: false, 429: true, 500: true, 503: true} {
+		if got := IsTemporary(&StatusError{Code: code}); got != want {
+			t.Errorf("status %d: temporary = %v, want %v", code, got, want)
+		}
+	}
+	if !IsTemporary(errors.New("dial unix /.fly/api: connect: connection refused")) {
+		t.Error("transport errors should be temporary")
+	}
+	if IsTemporary(nil) {
+		t.Error("nil is not temporary")
 	}
 }

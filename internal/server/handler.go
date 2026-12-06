@@ -41,8 +41,9 @@ func NewHandler(ctx context.Context, log *slog.Logger, cfg *config.Config) (http
 }
 
 // resolveMasterKeys decodes raw master keys and unwraps Fly-wrapped ones.
-// Unwrapping is retried for a while, since a transient Fly API failure at boot
-// would otherwise take the service down.
+// Transient failures (network, 5xx, 429) are retried for a while so a Fly API
+// blip at boot doesn't take the service down; permanent ones (unknown secret
+// key, wrong associated data, forbidden) fail immediately.
 func resolveMasterKeys(ctx context.Context, log *slog.Logger, cfg *config.Config) (map[string][]byte, error) {
 	out := map[string][]byte{}
 	var fly *flysecrets.Client
@@ -78,7 +79,7 @@ func unwrapWithRetry(ctx context.Context, log *slog.Logger, fly *flysecrets.Clie
 	backoff := time.Second
 	for {
 		raw, err := fly.Decrypt(ctx, mk.FlySecretKey, mk.FlyCiphertext, config.FlyMasterKeyAD(id))
-		if err == nil || time.Now().After(deadline) {
+		if err == nil || !flysecrets.IsTemporary(err) || time.Now().After(deadline) {
 			return raw, err
 		}
 		log.Warn("unwrapping master key failed, retrying", "id", id, "err", err, "backoff", backoff)

@@ -7,6 +7,8 @@ import (
 	"crypto/elliptic"
 	"crypto/mldsa"
 	"crypto/rand"
+	"crypto/rsa"
+	"crypto/sha256"
 	"crypto/sha512"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -89,6 +91,11 @@ type env struct {
 
 func newEnv(t *testing.T, iss *fakeIssuer, cfgYAML string, vars map[string]string) *env {
 	t.Helper()
+	return newEnvLog(t, iss, cfgYAML, vars, io.Discard)
+}
+
+func newEnvLog(t *testing.T, iss *fakeIssuer, cfgYAML string, vars map[string]string, logw io.Writer) *env {
+	t.Helper()
 	vars["ISSUER"] = iss.srv.URL
 	// Substituted values are always strings, so splice the list in directly.
 	cfgYAML = strings.ReplaceAll(cfgYAML, "${REVOKED}", vars["REVOKED"])
@@ -96,7 +103,7 @@ func newEnv(t *testing.T, iss *fakeIssuer, cfgYAML string, vars map[string]strin
 	if err != nil {
 		t.Fatal(err)
 	}
-	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	log := slog.New(slog.NewJSONHandler(logw, nil))
 	h, err := server.NewHandler(t.Context(), log, cfg)
 	if err != nil {
 		t.Fatal(err)
@@ -202,6 +209,10 @@ func TestEndToEnd(t *testing.T) {
 		// Wrong hash rejected client-side.
 		if _, err := s.Sign(nil, d[:32], crypto.SHA256); err == nil {
 			t.Fatal("want hash mismatch error")
+		}
+		// nil opts is an error, not a panic.
+		if _, err := s.Sign(nil, d[:], nil); err == nil {
+			t.Fatal("want error for nil opts on ECDSA")
 		}
 		// Another workload can't use it, even with the handle.
 		if _, err := appB.Signer(ctx, h); code(err) != connect.CodePermissionDenied {
@@ -315,6 +326,37 @@ func TestEndToEnd(t *testing.T) {
 		}
 	})
 
+	t.Run("rsa-pss options", func(t *testing.T) {
+		h, _, err := appA.CreateKey(ctx, flykmsv1.Algorithm_ALGORITHM_RSA_SIGN_PSS_3072_SHA256, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		s, err := appA.Signer(ctx, h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := sha256.Sum256([]byte("msg"))
+		for _, salt := range []int{rsa.PSSSaltLengthEqualsHash, 32} {
+			sig, err := s.Sign(nil, d[:], &rsa.PSSOptions{Hash: crypto.SHA256, SaltLength: salt})
+			if err != nil {
+				t.Fatalf("salt %d: %v", salt, err)
+			}
+			if err := rsa.VerifyPSS(s.Public().(*rsa.PublicKey), crypto.SHA256, d[:], sig, &rsa.PSSOptions{SaltLength: rsa.PSSSaltLengthEqualsHash}); err != nil {
+				t.Fatalf("salt %d verify: %v", salt, err)
+			}
+		}
+		for _, opts := range []crypto.SignerOpts{
+			&rsa.PSSOptions{Hash: crypto.SHA256, SaltLength: rsa.PSSSaltLengthAuto},
+			&rsa.PSSOptions{Hash: crypto.SHA256, SaltLength: 20},
+			(*rsa.PSSOptions)(nil),
+			crypto.SHA256,
+		} {
+			if _, err := s.Sign(nil, d[:], opts); err == nil {
+				t.Errorf("opts %#v: want error", opts)
+			}
+		}
+	})
+
 	t.Run("hmac", func(t *testing.T) {
 		h, _, err := appA.CreateKey(ctx, flykmsv1.Algorithm_ALGORITHM_HMAC_SHA256, "")
 		if err != nil {
@@ -368,4 +410,57 @@ func TestEndToEnd(t *testing.T) {
 			t.Fatalf("unrevoked key: %v", err)
 		}
 	})
+}
+
+func TestAuditLog(t *testing.T) {
+	ctx := context.Background()
+	iss := newFakeIssuer(t)
+	adminTok := strings.Repeat("a", 40)
+	var logs strings.Builder
+	e := newEnvLog(t, iss, cfgYAML, map[string]string{
+		"ACTIVE": "k1", "MK1": masterKey(), "MK2": masterKey(),
+		"NODE1_TOKEN": strings.Repeat("n", 40), "ADMIN_TOKEN": adminTok, "REVOKED": "[]",
+	}, &logs)
+
+	admin := client.New(e.url, client.StaticToken(adminTok))
+	_, ki, err := admin.CreateKey(ctx, flykmsv1.Algorithm_ALGORITHM_AES_256_GCM, "apiserver")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bad := client.New(e.url, client.StaticToken(strings.Repeat("z", 40)))
+	_, _ = bad.WhoAmI(ctx)
+
+	type entry map[string]any
+	var entries []entry
+	for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+		var m entry
+		if json.Unmarshal([]byte(line), &m) == nil && m["msg"] == "audit" {
+			entries = append(entries, m)
+		}
+	}
+	find := func(op string) entry {
+		for _, m := range entries {
+			if m["op"] == op {
+				return m
+			}
+		}
+		t.Fatalf("no audit entry for %s in:\n%s", op, logs.String())
+		return nil
+	}
+	c := find("create")
+	for k, want := range map[string]any{
+		"principal": "token:admin", "key_id": ki.GetKeyId(), "policy": "apiserver",
+		"result": "ok", "procedure": "/flykms.v1.KMSService/CreateKey", "master_key_id": "k1",
+	} {
+		if c[k] != want {
+			t.Errorf("create %s = %v, want %v", k, c[k], want)
+		}
+	}
+	if c["client_ip"] == "" || c["client_ip"] == nil {
+		t.Error("create has no client_ip")
+	}
+	a := find("authenticate")
+	if a["result"] != "unauthenticated" || a["procedure"] != "/flykms.v1.KMSService/WhoAmI" {
+		t.Errorf("authenticate entry = %v", a)
+	}
 }

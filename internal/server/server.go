@@ -51,13 +51,70 @@ func (s *Server) authInterceptor(next connect.ServerFunc) connect.ServerFunc {
 		if !ok {
 			return connect.NewError(connect.CodeInternal, "no call info")
 		}
+		md := requestMeta{
+			procedure: spec.Procedure,
+			clientIP:  info.RequestHeader().Get("Fly-Client-IP"),
+			requestID: info.RequestHeader().Get("Fly-Request-Id"),
+		}
+		if md.clientIP == "" {
+			md.clientIP = info.PeerAddr
+		}
+		ctx = context.WithValue(ctx, requestMetaKey{}, md)
 		p, err := s.authn.Authenticate(ctx, info.RequestHeader().Get("Authorization"))
 		if err != nil {
-			s.log.InfoContext(ctx, "authentication failed", "procedure", spec.Procedure, "peer", info.PeerAddr, "err", err)
+			s.log.WarnContext(ctx, "audit", append(md.attrs(), "op", "authenticate", "result", "unauthenticated", "err", err)...)
 			return connect.NewError(connect.CodeUnauthenticated, "unauthenticated")
 		}
 		return next(auth.WithPrincipal(ctx, p), spec, stream)
 	}
+}
+
+// requestMeta is per-request context for audit logs. Behind the Fly proxy
+// the TCP peer is the proxy, so the client IP comes from Fly-Client-IP.
+type requestMeta struct {
+	procedure string
+	clientIP  string
+	requestID string
+}
+
+type requestMetaKey struct{}
+
+func (m requestMeta) attrs() []any {
+	a := []any{"procedure", m.procedure, "client_ip", m.clientIP}
+	if m.requestID != "" {
+		a = append(a, "request_id", m.requestID)
+	}
+	return a
+}
+
+func metaFrom(ctx context.Context) requestMeta {
+	m, _ := ctx.Value(requestMetaKey{}).(requestMeta)
+	return m
+}
+
+// principalAttrs adds token details useful for tracing a call back to a
+// workload: the token ID, and for Kubernetes service account tokens the pod.
+func principalAttrs(p *auth.Principal) []any {
+	a := []any{"principal", p.String()}
+	if p.Kind != auth.KindOIDC {
+		return a
+	}
+	if jti, ok := p.Claims["jti"].(string); ok && jti != "" {
+		a = append(a, "jti", jti)
+	}
+	if k8s, ok := p.Claims["kubernetes.io"].(map[string]any); ok {
+		if pod, ok := k8s["pod"].(map[string]any); ok {
+			if name, ok := pod["name"].(string); ok {
+				a = append(a, "k8s_pod", name)
+			}
+		}
+		if node, ok := k8s["node"].(map[string]any); ok {
+			if name, ok := node["name"].(string); ok {
+				a = append(a, "k8s_node", name)
+			}
+		}
+	}
+	return a
 }
 
 func principal(ctx context.Context) (*auth.Principal, error) {
@@ -71,11 +128,15 @@ func principal(ctx context.Context) (*auth.Principal, error) {
 // audit logs the outcome of an operation and maps internal errors to RPC
 // errors, keeping authorization details out of responses.
 func (s *Server) audit(ctx context.Context, op string, p *auth.Principal, hdr *handlepb.HandleHeader, err error) error {
-	attrs := []any{"op", op, "principal", p.String()}
+	attrs := append(metaFrom(ctx).attrs(), "op", op)
+	attrs = append(attrs, principalAttrs(p)...)
 	if hdr != nil {
-		attrs = append(attrs, "key_id", hex.EncodeToString(hdr.GetKeyId()), "alg", hdr.GetAlgorithm().String())
-		if b, ok := hdr.GetBinding().(*handlepb.HandleHeader_Policy); ok {
+		attrs = append(attrs, "key_id", hex.EncodeToString(hdr.GetKeyId()), "alg", hdr.GetAlgorithm().String(), "master_key_id", hdr.GetMasterKeyId())
+		switch b := hdr.GetBinding().(type) {
+		case *handlepb.HandleHeader_Policy:
 			attrs = append(attrs, "policy", b.Policy)
+		case *handlepb.HandleHeader_Owner:
+			attrs = append(attrs, "owner", b.Owner)
 		}
 	}
 	if err == nil {
@@ -152,6 +213,7 @@ func (s *Server) CreateKey(ctx context.Context, req *flykmsv1.CreateKeyRequest) 
 		KeyId:       kid,
 		Algorithm:   req.GetAlgorithm(),
 		CreatedUnix: s.now().Unix(),
+		MasterKeyId: s.master.Active(),
 	}
 	if req.GetPolicy() != "" {
 		hdr.Binding = &handlepb.HandleHeader_Policy{Policy: req.GetPolicy()}
@@ -273,7 +335,10 @@ func (s *Server) Rewrap(ctx context.Context, req *flykmsv1.RewrapRequest) (*flyk
 	if err := s.policy.CanRewrap(p, hdr); err != nil {
 		return nil, s.audit(ctx, "rewrap", p, hdr, err)
 	}
+	from := hdr.GetMasterKeyId()
 	handle, err := s.master.Seal(hdr, material)
+	hdr.MasterKeyId = s.master.Active()
+	s.log.InfoContext(ctx, "rewrap", "key_id", hex.EncodeToString(hdr.GetKeyId()), "from_master_key_id", from, "to_master_key_id", hdr.GetMasterKeyId())
 	if err := s.audit(ctx, "rewrap", p, hdr, err); err != nil {
 		return nil, err
 	}
@@ -285,6 +350,7 @@ func (s *Server) WhoAmI(ctx context.Context, _ *flykmsv1.WhoAmIRequest) (*flykms
 	if err != nil {
 		return nil, err
 	}
+	_ = s.audit(ctx, "whoami", p, nil, nil)
 	return &flykmsv1.WhoAmIResponse{
 		Principal:   p.String(),
 		Admin:       s.policy.IsAdmin(p),
