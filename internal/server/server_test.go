@@ -14,12 +14,15 @@ import (
 	"crypto/x509/pkix"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"log/slog"
 	"math/big"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,43 +38,85 @@ import (
 
 const audience = "https://kms.test"
 
-// fakeIssuer is a minimal OIDC issuer serving discovery and JWKS.
+// fakeIssuer is a minimal OIDC issuer serving discovery and JWKS. Keys can
+// be added while it's running, to simulate rotation.
 type fakeIssuer struct {
 	srv *httptest.Server
-	key *ecdsa.PrivateKey
+
+	mu   sync.Mutex
+	keys []issuerKey
+	algs []string
+}
+
+type issuerKey struct {
+	kid string
+	alg jose.SignatureAlgorithm
+	key crypto.Signer
 }
 
 func newFakeIssuer(t *testing.T) *fakeIssuer {
-	key, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	fi := &fakeIssuer{key: key}
+	fi := &fakeIssuer{}
+	fi.addKey(jose.ES256, elliptic.P256())
 	mux := http.NewServeMux()
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		fi.mu.Lock()
+		algs := slices.Clone(fi.algs)
+		fi.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"issuer":                                fi.srv.URL,
 			"jwks_uri":                              fi.srv.URL + "/jwks",
-			"id_token_signing_alg_values_supported": []string{"ES256"},
+			"id_token_signing_alg_values_supported": algs,
 			"response_types_supported":              []string{"id_token"},
 			"subject_types_supported":               []string{"public"},
 		})
 	})
 	mux.HandleFunc("/jwks", func(w http.ResponseWriter, _ *http.Request) {
-		_ = json.NewEncoder(w).Encode(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: key.Public(), KeyID: "k", Algorithm: "ES256", Use: "sig"}}})
+		fi.mu.Lock()
+		var set jose.JSONWebKeySet
+		for _, k := range fi.keys {
+			set.Keys = append(set.Keys, jose.JSONWebKey{Key: k.key.Public(), KeyID: k.kid, Algorithm: string(k.alg), Use: "sig"})
+		}
+		fi.mu.Unlock()
+		w.Header().Set("Content-Type", "application/jwk-set+json")
+		_ = json.NewEncoder(w).Encode(set)
 	})
 	fi.srv = httptest.NewServer(mux)
 	t.Cleanup(fi.srv.Close)
 	return fi
 }
 
+// addKey adds a signing key (and its algorithm to discovery) and returns it.
+func (fi *fakeIssuer) addKey(alg jose.SignatureAlgorithm, curve elliptic.Curve) issuerKey {
+	key, _ := ecdsa.GenerateKey(curve, rand.Reader)
+	fi.mu.Lock()
+	defer fi.mu.Unlock()
+	k := issuerKey{kid: fmt.Sprintf("k%d", len(fi.keys)), alg: alg, key: key}
+	fi.keys = append(fi.keys, k)
+	if !slices.Contains(fi.algs, string(alg)) {
+		fi.algs = append(fi.algs, string(alg))
+	}
+	return k
+}
+
 func (fi *fakeIssuer) token(t *testing.T, sub, aud string) string {
-	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: jose.ES256, Key: fi.key}, (&jose.SignerOptions{}).WithHeader("kid", "k"))
+	fi.mu.Lock()
+	k := fi.keys[0]
+	fi.mu.Unlock()
+	now := time.Now()
+	return fi.sign(t, k, jwt.Claims{
+		Issuer: fi.srv.URL, Subject: sub, Audience: jwt.Audience{aud},
+		IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
+	})
+}
+
+func (fi *fakeIssuer) sign(t *testing.T, k issuerKey, claims jwt.Claims) string {
+	t.Helper()
+	sig, err := jose.NewSigner(jose.SigningKey{Algorithm: k.alg, Key: k.key}, (&jose.SignerOptions{}).WithHeader("kid", k.kid))
 	if err != nil {
 		t.Fatal(err)
 	}
-	now := time.Now()
-	tok, err := jwt.Signed(sig).Claims(jwt.Claims{
-		Issuer: fi.srv.URL, Subject: sub, Audience: jwt.Audience{aud},
-		IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
-	}).Serialize()
+	tok, err := jwt.Signed(sig).Claims(claims).Serialize()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -462,5 +507,69 @@ func TestAuditLog(t *testing.T) {
 	a := find("authenticate")
 	if a["result"] != "unauthenticated" || a["procedure"] != "/flykms.v1.KMSService/WhoAmI" {
 		t.Errorf("authenticate entry = %v", a)
+	}
+}
+
+// TestIssuerKeyRotation covers kube1 moving its service account signer from
+// ES256 to a new ES384 key after flykms started: tokens signed with the new
+// key must verify without a restart.
+func TestIssuerKeyRotation(t *testing.T) {
+	ctx := context.Background()
+	iss := newFakeIssuer(t)
+	e := newEnv(t, iss, cfgYAML, map[string]string{
+		"ACTIVE": "k1", "MK1": masterKey(), "MK2": masterKey(),
+		"NODE1_TOKEN": strings.Repeat("n", 40), "ADMIN_TOKEN": strings.Repeat("a", 40), "REVOKED": "[]",
+	})
+	sub := "system:serviceaccount:app:a"
+	// Prime discovery with only the ES256 key.
+	if _, err := client.New(e.url, client.StaticToken(iss.token(t, sub, audience))).WhoAmI(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	k384 := iss.addKey(jose.ES384, elliptic.P384())
+	now := time.Now()
+	tok := iss.sign(t, k384, jwt.Claims{
+		Issuer: iss.srv.URL, Subject: sub, Audience: jwt.Audience{audience},
+		IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Hour)),
+	})
+	who, err := client.New(e.url, client.StaticToken(tok)).WhoAmI(ctx)
+	if err != nil {
+		t.Fatalf("ES384 token after rotation: %v", err)
+	}
+	if !strings.HasSuffix(who.GetPrincipal(), "#"+sub) {
+		t.Fatalf("principal = %s", who.GetPrincipal())
+	}
+}
+
+func TestOIDCClaimValidation(t *testing.T) {
+	ctx := context.Background()
+	iss := newFakeIssuer(t)
+	e := newEnv(t, iss, cfgYAML, map[string]string{
+		"ACTIVE": "k1", "MK1": masterKey(), "MK2": masterKey(),
+		"NODE1_TOKEN": strings.Repeat("n", 40), "ADMIN_TOKEN": strings.Repeat("a", 40), "REVOKED": "[]",
+	})
+	iss.mu.Lock()
+	k := iss.keys[0]
+	iss.mu.Unlock()
+	now := time.Now()
+	base := jwt.Claims{Issuer: iss.srv.URL, Subject: "system:serviceaccount:app:a", Audience: jwt.Audience{audience}, IssuedAt: jwt.NewNumericDate(now), Expiry: jwt.NewNumericDate(now.Add(time.Hour))}
+	for name, mod := range map[string]func(*jwt.Claims){
+		"expired":        func(c *jwt.Claims) { c.Expiry = jwt.NewNumericDate(now.Add(-5 * time.Minute)) },
+		"not yet valid":  func(c *jwt.Claims) { c.NotBefore = jwt.NewNumericDate(now.Add(5 * time.Minute)) },
+		"no expiry":      func(c *jwt.Claims) { c.Expiry = nil },
+		"no subject":     func(c *jwt.Claims) { c.Subject = "" },
+		"wrong audience": func(c *jwt.Claims) { c.Audience = jwt.Audience{"https://other"} },
+	} {
+		c := base
+		mod(&c)
+		if _, err := client.New(e.url, client.StaticToken(iss.sign(t, k, c))).WhoAmI(ctx); code(err) != connect.CodeUnauthenticated {
+			t.Errorf("%s: want unauthenticated, got %v", name, err)
+		}
+	}
+	// Within the clock skew is fine.
+	c := base
+	c.NotBefore = jwt.NewNumericDate(now.Add(20 * time.Second))
+	if _, err := client.New(e.url, client.StaticToken(iss.sign(t, k, c))).WhoAmI(ctx); err != nil {
+		t.Errorf("nbf within skew: %v", err)
 	}
 }

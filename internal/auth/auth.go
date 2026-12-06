@@ -9,12 +9,12 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"net/http"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/coreos/go-oidc/v3/oidc"
+	"lds.li/oauth2ext/jwt"
+	"lds.li/oauth2ext/provider"
 
 	"lds.li/flykms/internal/config"
 )
@@ -64,7 +64,7 @@ func PrincipalFrom(ctx context.Context) (*Principal, bool) {
 	return p, ok
 }
 
-// Authenticator verifies static tokens and OIDC ID tokens.
+// Authenticator verifies static tokens and OIDC-issued JWTs.
 type Authenticator struct {
 	log      *slog.Logger
 	tokens   map[[32]byte]string
@@ -87,13 +87,42 @@ func New(ctx context.Context, log *slog.Logger, cfg *config.Config) (*Authentica
 		a.tokens[d] = t.Name
 	}
 	for _, ic := range cfg.Issuers {
-		iss := &issuer{url: ic.URL, audience: cfg.Audience, log: log}
+		algs := DefaultAlgorithms
+		if len(ic.Algorithms) > 0 {
+			algs = nil
+			for _, alg := range ic.Algorithms {
+				algs = append(algs, jwt.Algorithm(alg))
+			}
+		}
+		iss := &issuer{
+			url: ic.URL,
+			log: log,
+			policy: jwt.ValidationPolicy{
+				ExpectedAudiences: []string{cfg.Audience},
+				AllowedAlgorithms: algs,
+				// The audience is pinned to this service, so typ adds nothing;
+				// Kubernetes service account tokens don't set it.
+				Type:      jwt.TypeAny,
+				ClockSkew: jwt.DefaultClockSkew,
+			},
+		}
 		a.issuers[ic.URL] = iss
 		// Warm discovery in the background; failures are retried on demand
 		// so an issuer being down at boot doesn't block startup.
-		go func() { _, _ = iss.verifier(ctx) }()
+		go func() { _, _ = iss.provider(ctx) }()
 	}
 	return a, nil
+}
+
+// DefaultAlgorithms are the JWS algorithms accepted from an issuer unless its
+// config lists its own. The allowlist is ours, not taken from the issuer's
+// discovery document, so an issuer adding an algorithm (e.g. a signing key
+// rotation from ES256 to ES384) doesn't need a restart here.
+var DefaultAlgorithms = []jwt.Algorithm{
+	jwt.RS256, jwt.RS384, jwt.RS512,
+	jwt.PS256, jwt.PS384, jwt.PS512,
+	jwt.ES256, jwt.ES384, jwt.ES512,
+	jwt.EdDSA,
 }
 
 // Authenticate resolves the value of an Authorization header to a principal.
@@ -124,22 +153,23 @@ func (a *Authenticator) authenticateOIDC(ctx context.Context, tok string) (*Prin
 	if !ok {
 		return nil, fmt.Errorf("%w: untrusted issuer %q", ErrUnauthenticated, issURL)
 	}
-	v, err := iss.verifier(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("%w: issuer %s unavailable: %v", ErrUnauthenticated, issURL, err)
-	}
-	idt, err := v.Verify(ctx, tok)
+	vt, err := iss.verify(ctx, tok)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrUnauthenticated, err)
 	}
-	if idt.Subject == "" {
+	sub, err := vt.Subject()
+	if err != nil || sub == "" {
 		return nil, fmt.Errorf("%w: token has no subject", ErrUnauthenticated)
 	}
+	payload, err := vt.Payload()
+	if err != nil {
+		return nil, fmt.Errorf("%w: reading claims: %v", ErrUnauthenticated, err)
+	}
 	var claims map[string]any
-	if err := idt.Claims(&claims); err != nil {
+	if err := json.Unmarshal(payload, &claims); err != nil {
 		return nil, fmt.Errorf("%w: decoding claims: %v", ErrUnauthenticated, err)
 	}
-	return &Principal{Kind: KindOIDC, Issuer: idt.Issuer, Subject: idt.Subject, Claims: claims}, nil
+	return &Principal{Kind: KindOIDC, Issuer: issURL, Subject: sub, Claims: claims}, nil
 }
 
 func unverifiedIssuer(tok string) (string, error) {
@@ -157,42 +187,97 @@ func unverifiedIssuer(tok string) (string, error) {
 	return c.Iss, nil
 }
 
-// issuer lazily performs OIDC discovery, retrying at most every retryEvery.
+// issuer verifies tokens from one OIDC issuer. Discovery happens lazily and
+// is retried at most every retryEvery; after that the provider refreshes
+// metadata and keys itself, following the issuer's HTTP caching headers.
 type issuer struct {
-	url      string
-	audience string
-	log      *slog.Logger
+	url    string
+	log    *slog.Logger
+	policy jwt.ValidationPolicy
 
-	mu          sync.Mutex
-	v           *oidc.IDTokenVerifier
-	lastAttempt time.Time
-	lastErr     error
+	mu           sync.Mutex
+	p            *provider.Provider
+	lastAttempt  time.Time
+	lastErr      error
+	lastForceKey time.Time
 }
 
-const retryEvery = 10 * time.Second
+const (
+	retryEvery = 10 * time.Second
+	// forceRefreshEvery limits forced key refreshes triggered by tokens
+	// signed with a key we don't know.
+	forceRefreshEvery = 30 * time.Second
+)
 
-func (i *issuer) verifier(ctx context.Context) (*oidc.IDTokenVerifier, error) {
+func (i *issuer) provider(ctx context.Context) (*provider.Provider, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
-	if i.v != nil {
-		return i.v, nil
+	if i.p != nil {
+		return i.p, nil
 	}
 	if time.Since(i.lastAttempt) < retryEvery && i.lastErr != nil {
 		return nil, i.lastErr
 	}
 	i.lastAttempt = time.Now()
-	// The provider's key set keeps using the context passed here for JWKS
-	// refreshes, so it must outlive the request: detach it from
-	// cancellation and bound requests with a client timeout instead.
-	octx := oidc.ClientContext(context.WithoutCancel(ctx), &http.Client{Timeout: 10 * time.Second})
-	p, err := oidc.NewProvider(octx, i.url)
+	p, err := provider.DiscoverOIDCProvider(ctx, i.url, provider.DiscoveryConfig{RequestTimeout: 10 * time.Second})
 	if err != nil {
 		i.lastErr = err
 		i.log.Warn("oidc discovery failed", "issuer", i.url, "err", err)
 		return nil, err
 	}
-	i.v = p.Verifier(&oidc.Config{ClientID: i.audience})
-	i.lastErr = nil
+	i.p, i.lastErr = p, nil
 	i.log.Info("oidc issuer ready", "issuer", i.url)
-	return i.v, nil
+	return p, nil
+}
+
+// verify checks tok. If no key matches (the issuer may have just rotated),
+// keys are refreshed once and verification retried, at most every
+// forceRefreshEvery.
+func (i *issuer) verify(ctx context.Context, tok string) (*jwt.VerifiedJWT, error) {
+	p, err := i.provider(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("issuer %s unavailable: %w", i.url, err)
+	}
+	vt, err := i.verifyWith(ctx, p, tok)
+	if err == nil || !isKeyError(err) || !i.mayForceRefresh() {
+		return vt, err
+	}
+	if rerr := p.Refresh(ctx); rerr != nil {
+		i.log.Warn("oidc key refresh failed", "issuer", i.url, "err", rerr)
+		return nil, err
+	}
+	i.log.Info("refreshed oidc keys after unknown key", "issuer", i.url)
+	return i.verifyWith(ctx, p, tok)
+}
+
+func (i *issuer) verifyWith(ctx context.Context, p *provider.Provider, tok string) (*jwt.VerifiedJWT, error) {
+	v, err := p.Verifier(ctx, i.policy)
+	if err != nil {
+		return nil, err
+	}
+	vt, err := v.Verify(tok)
+	if err != nil {
+		// Include the detailed reason for logs; callers only ever see
+		// "unauthenticated".
+		if ve, ok := errors.AsType[*jwt.VerificationError](err); ok {
+			return nil, fmt.Errorf("%w (%s)", err, ve.Details())
+		}
+		return nil, err
+	}
+	return vt, nil
+}
+
+func isKeyError(err error) bool {
+	ve, ok := errors.AsType[*jwt.VerificationError](err)
+	return ok && ve.Code() == jwt.VerificationErrorCodeKey
+}
+
+func (i *issuer) mayForceRefresh() bool {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if time.Since(i.lastForceKey) < forceRefreshEvery {
+		return false
+	}
+	i.lastForceKey = time.Now()
+	return true
 }

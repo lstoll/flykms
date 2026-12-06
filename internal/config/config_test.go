@@ -93,6 +93,7 @@ func TestParseErrors(t *testing.T) {
 		"unknown issuer": {strings.Replace(base, "- issuer: https://issuer.example.com", "- issuer: https://other.example.com", 1), good},
 		"bad active":     {strings.Replace(base, "active: k1", "active: k2", 1), good},
 		"bad revoked":    {base + "revoked_keys: [zz]\n", good},
+		"bad issuer alg": {strings.Replace(base, "  - url: https://issuer.example.com\n", "  - url: https://issuer.example.com\n    algorithms: [HS256]\n", 1), good},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Parse([]byte(tc.yaml), env(tc.env)); err == nil {

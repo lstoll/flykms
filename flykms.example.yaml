@@ -18,8 +18,14 @@ master_keys:
     k1: ${FLYKMS_MASTER_KEY_K1}
     # k1: fly:FLYKMS_MASTER:<base64 ciphertext>
 
+# Trusted OIDC issuers. Signing algorithms are an allowlist we control, not
+# read from the issuer's discovery document; by default every asymmetric JWS
+# algorithm is accepted (RS*, PS*, ES*, EdDSA). Keys are refreshed following
+# the issuer's caching headers, and immediately when a token arrives signed
+# with an unknown key.
 issuers:
   - url: https://oidc.kube1.example.com
+    # algorithms: [ES256, ES384]
   # - url: https://oidc.fly.io/<org>
 
 # Static bearer tokens, for callers with no OIDC identity (e.g. the kube

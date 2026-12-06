@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 
 	"go.yaml.in/yaml/v3"
@@ -69,6 +70,16 @@ type MasterKeys struct {
 
 type Issuer struct {
 	URL string `yaml:"url"`
+	// Algorithms optionally restricts the JWS algorithms accepted from this
+	// issuer. Empty accepts every asymmetric algorithm flykms can verify.
+	// The issuer's discovery document is never used for this.
+	Algorithms []string `yaml:"algorithms"`
+}
+
+// SupportedJWTAlgorithms are the values allowed in Issuer.Algorithms.
+var SupportedJWTAlgorithms = []string{
+	"RS256", "RS384", "RS512", "PS256", "PS384", "PS512",
+	"ES256", "ES384", "ES512", "EdDSA",
 }
 
 type Token struct {
@@ -301,6 +312,11 @@ func (c *Config) validate() error {
 		}
 		if issuers[iss.URL] {
 			return fmt.Errorf("issuer %q listed twice", iss.URL)
+		}
+		for _, alg := range iss.Algorithms {
+			if !slices.Contains(SupportedJWTAlgorithms, alg) {
+				return fmt.Errorf("issuer %q: unsupported algorithm %q (supported: %s)", iss.URL, alg, strings.Join(SupportedJWTAlgorithms, ", "))
+			}
 		}
 		issuers[iss.URL] = true
 	}

@@ -21,7 +21,7 @@ A policy member is either a static token by name or an OIDC issuer plus subject.
 
 Admins can create policy-bound keys and rewrap handles, but they can't use any keys.
 
-OIDC tokens must carry the configured `audience`, and every call sends its token as `Authorization: Bearer <token>`.
+Every call sends its token as `Authorization: Bearer <token>`. OIDC tokens are verified with [`lds.li/oauth2ext`](https://pkg.go.dev/lds.li/oauth2ext). A token must come from a configured issuer, carry the configured `audience`, have a subject and an expiry, and pass `exp`/`nbf`/`iat` checks with a minute of clock skew. The signing algorithm must be on an allowlist we control: every asymmetric JWS algorithm by default, or the issuer's `algorithms` from the config. The issuer's discovery document is never used for that, so an issuer adding an algorithm or rotating keys doesn't need a restart. Keys are refreshed following the issuer's caching headers, and straight away (at most every 30 seconds) when a token arrives signed with a key we haven't seen.
 
 ## Master key
 
